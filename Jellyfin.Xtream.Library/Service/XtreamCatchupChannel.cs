@@ -52,6 +52,11 @@ namespace Jellyfin.Xtream.Library.Service;
 /// </summary>
 public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequiresMediaInfoCallback, IHasCacheKey
 {
+    /// <summary>
+    /// Display name of the catch-up channel.
+    /// </summary>
+    internal const string ChannelDisplayName = "Xtream Catch-up";
+
     private readonly LiveTvService _liveTvService;
     private readonly CatchupEpgCache _epgCache;
     private readonly IMediaEncoder _mediaEncoder;
@@ -92,7 +97,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     /// dead row behind.
     /// </para>
     /// </summary>
-    public string Name => "Xtream Catch-up";
+    public string Name => ChannelDisplayName;
 
     /// <inheritdoc />
     public string Description => "Watch programmes that have already aired, from your provider's archive.";
