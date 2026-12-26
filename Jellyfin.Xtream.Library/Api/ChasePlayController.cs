@@ -15,7 +15,10 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -27,13 +30,15 @@ namespace Jellyfin.Xtream.Library.Api;
 
 /// <summary>
 /// Serves HLS EVENT master playlists for in-progress catch-up chase-play directly to HLS clients
-/// without invoking FFmpeg.
+/// without invoking FFmpeg, along with the web OSD live-edge indicator script.
 /// </summary>
 [ApiController]
 [Route("XtreamLibrary/ChasePlay")]
 public class ChasePlayController : ControllerBase
 {
-    private static readonly ConcurrentDictionary<string, string> _routes = new(StringComparer.OrdinalIgnoreCase);
+    private const string OsdScriptResourceName = "Jellyfin.Xtream.Library.Configuration.Web.chaseplay-osd.js";
+
+    private static readonly ConcurrentDictionary<string, ChasePlayRouteEntry> _routes = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ChasePlayController> _logger;
@@ -54,11 +59,15 @@ public class ChasePlayController : ControllerBase
     /// </summary>
     /// <param name="mediaSourceId">Media source ID.</param>
     /// <param name="upstreamUrl">Upstream master playlist URL.</param>
-    internal static void Register(string mediaSourceId, string upstreamUrl)
+    /// <param name="runTimeTicks">Optional scheduled programme runtime in ticks.</param>
+    internal static void Register(string mediaSourceId, string upstreamUrl, long? runTimeTicks = null)
     {
         if (!string.IsNullOrWhiteSpace(mediaSourceId) && !string.IsNullOrWhiteSpace(upstreamUrl))
         {
-            _routes[mediaSourceId] = upstreamUrl;
+            double? runtimeSeconds = runTimeTicks is > 0
+                ? runTimeTicks.Value / (double)TimeSpan.TicksPerSecond
+                : null;
+            _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds);
         }
     }
 
@@ -74,7 +83,7 @@ public class ChasePlayController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetMasterPlaylist([FromRoute] string id, CancellationToken cancellationToken)
     {
-        if (!_routes.TryGetValue(id, out var upstreamUrl))
+        if (!_routes.TryGetValue(id, out var entry))
         {
             return NotFound();
         }
@@ -83,7 +92,7 @@ public class ChasePlayController : ControllerBase
         {
             using var client = _httpClientFactory.CreateClient();
             client.Timeout = TimeSpan.FromSeconds(15);
-            using var response = await client.GetAsync(upstreamUrl, cancellationToken).ConfigureAwait(false);
+            using var response = await client.GetAsync(entry.UpstreamUrl, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Upstream chase-play master playlist returned {StatusCode} for {Id}", response.StatusCode, id);
@@ -92,6 +101,12 @@ public class ChasePlayController : ControllerBase
 
             var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             Response.Headers.CacheControl = "no-cache";
+            if (entry.RuntimeSeconds is > 0)
+            {
+                Response.Headers["X-ChasePlay-Runtime"] = entry.RuntimeSeconds.Value.ToString("F3", CultureInfo.InvariantCulture);
+                Response.Headers["Access-Control-Expose-Headers"] = "X-ChasePlay-Runtime";
+            }
+
             return Content(content, "application/vnd.apple.mpegurl");
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException)
@@ -100,4 +115,49 @@ public class ChasePlayController : ControllerBase
             return StatusCode(StatusCodes.Status502BadGateway);
         }
     }
+
+    /// <summary>
+    /// Returns metadata for a registered chase-play stream so webOS native HLS clients can query runtime.
+    /// </summary>
+    /// <param name="id">The media source ID.</param>
+    /// <returns>JSON object containing runtimeSeconds.</returns>
+    [HttpGet("{id}/info")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetInfo([FromRoute] string id)
+    {
+        if (!_routes.TryGetValue(id, out var entry))
+        {
+            return NotFound();
+        }
+
+        Response.Headers.CacheControl = "no-cache";
+        return Ok(new { runtimeSeconds = entry.RuntimeSeconds });
+    }
+
+    /// <summary>
+    /// Serves the embedded JavaScript overlay that draws the live-edge seekbar indicator in webOS / web clients.
+    /// </summary>
+    /// <returns>The JavaScript file.</returns>
+    [HttpGet("osd.js")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetOsdScript()
+    {
+        using var stream = typeof(ChasePlayController).Assembly.GetManifestResourceStream(OsdScriptResourceName);
+        if (stream is null)
+        {
+            return NotFound();
+        }
+
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var script = reader.ReadToEnd();
+        _logger.LogInformation("Served ChasePlay OSD script to {RemoteIp}", HttpContext.Connection.RemoteIpAddress);
+        Response.Headers.CacheControl = "no-cache";
+        return Content(script, "application/javascript; charset=utf-8");
+    }
+
+    private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds);
 }

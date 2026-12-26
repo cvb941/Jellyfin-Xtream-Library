@@ -47,7 +47,7 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
                     continue;
                 }
 
-                ChasePlayController.Register(source.Id, source.Path);
+                ChasePlayController.Register(source.Id, source.Path, source.RunTimeTicks);
                 source.SupportsDirectPlay = false;
                 source.SupportsDirectStream = false;
                 source.SupportsTranscoding = true;
