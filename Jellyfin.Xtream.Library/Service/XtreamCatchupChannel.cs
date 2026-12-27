@@ -247,11 +247,20 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
 
         var itemId = items[0].Id.ToString("N", CultureInfo.InvariantCulture);
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (reference.StartUnix <= nowUnix && nowUnix < reference.StopUnix && _httpClientFactory is not null)
+        if (reference.StartUnix <= nowUnix && _httpClientFactory is not null)
         {
+            bool isInProgress = nowUnix < reference.StopUnix;
+            long? vodRuntimeTicks = isInProgress
+                ? null
+                : (reference.StopUnix - reference.StartUnix) * TimeSpan.TicksPerSecond;
             var hlsUrl = CatchupUrlBuilder.BuildPlaybackUrl(
                 baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, "m3u8");
-            var hlsSource = await TryBuildHlsChasePlaySourceAsync(itemId, hlsUrl, cancellationToken).ConfigureAwait(false);
+            var hlsSource = await TryBuildHlsChasePlaySourceAsync(
+                itemId,
+                hlsUrl,
+                isInProgress,
+                vodRuntimeTicks,
+                cancellationToken).ConfigureAwait(false);
             if (hlsSource is not null)
             {
                 return new[] { hlsSource };
@@ -314,6 +323,8 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     private async Task<MediaSourceInfo?> TryBuildHlsChasePlaySourceAsync(
         string id,
         string hlsUrl,
+        bool isInfiniteStream,
+        long? runTimeTicks,
         CancellationToken cancellationToken)
     {
         try
@@ -332,7 +343,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
                 return null;
             }
 
-            return ParseHlsMasterMediaSource(id, hlsUrl, body);
+            return ParseHlsMasterMediaSource(id, hlsUrl, body, isInfiniteStream, runTimeTicks);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException)
         {
@@ -341,7 +352,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         }
     }
 
-    internal static MediaSourceInfo ParseHlsMasterMediaSource(string id, string hlsUrl, string masterPlaylist)
+    internal static MediaSourceInfo ParseHlsMasterMediaSource(string id, string hlsUrl, string masterPlaylist, bool isInfiniteStream = true, long? runTimeTicks = null)
     {
         var streams = new List<MediaStream>();
         int streamIndex = 0;
@@ -467,8 +478,8 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
             Protocol = MediaProtocol.Http,
             Container = "hls",
             IsRemote = true,
-            IsInfiniteStream = true,
-            RunTimeTicks = null,
+            IsInfiniteStream = isInfiniteStream,
+            RunTimeTicks = runTimeTicks,
             SupportsProbing = false,
             SupportsDirectPlay = true,
             SupportsDirectStream = true,

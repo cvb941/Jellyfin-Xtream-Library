@@ -17,62 +17,107 @@ using System;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
+using Jellyfin.Xtream.Library.Service;
+using MediaBrowser.Controller.Channels;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.LiveTv;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Xtream.Library.Api;
 
 /// <summary>
-/// Serves HLS EVENT master playlists for in-progress catch-up chase-play directly to HLS clients
-/// without invoking FFmpeg, along with the web OSD live-edge indicator script.
+/// Serves HLS master playlists for in-progress catch-up chase-play and finished VOD timeshift
+/// directly to HLS clients without invoking FFmpeg, along with OSD script and switch endpoints.
 /// </summary>
 [ApiController]
 [Route("XtreamLibrary/ChasePlay")]
 public class ChasePlayController : ControllerBase
 {
     private const string OsdScriptResourceName = "Jellyfin.Xtream.Library.Configuration.Web.chaseplay-osd.js";
+    private const string XtreamPrefix = "xtream_";
 
     private static readonly ConcurrentDictionary<string, ChasePlayRouteEntry> _routes = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ChasePlayController> _logger;
+    private readonly ILibraryManager? _libraryManager;
+    private readonly ISessionManager? _sessionManager;
+    private readonly LiveTvService? _liveTvService;
+    private readonly IChannelManager? _channelManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ChasePlayController"/> class.
     /// </summary>
-    /// <param name="httpClientFactory">HTTP client factory.</param>
-    /// <param name="logger">Logger.</param>
-    public ChasePlayController(IHttpClientFactory httpClientFactory, ILogger<ChasePlayController> logger)
+    /// <param name="httpClientFactory">The HTTP client factory.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="libraryManager">The Jellyfin library manager.</param>
+    /// <param name="sessionManager">The Jellyfin session manager.</param>
+    /// <param name="liveTvService">The Xtream Live TV service.</param>
+    /// <param name="channelManager">The Jellyfin channel manager.</param>
+    [ActivatorUtilitiesConstructor]
+    public ChasePlayController(
+        IHttpClientFactory httpClientFactory,
+        ILogger<ChasePlayController> logger,
+        ILibraryManager libraryManager,
+        ISessionManager sessionManager,
+        LiveTvService liveTvService,
+        IChannelManager channelManager)
     {
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _libraryManager = libraryManager;
+        _sessionManager = sessionManager;
+        _liveTvService = liveTvService;
+        _channelManager = channelManager;
     }
 
     /// <summary>
-    /// Registers an upstream HLS master playlist URL for a catch-up media source ID.
+    /// Initializes a new instance of the <see cref="ChasePlayController"/> class for unit tests.
+    /// </summary>
+    /// <param name="httpClientFactory">The HTTP client factory.</param>
+    /// <param name="logger">The logger.</param>
+    internal ChasePlayController(IHttpClientFactory httpClientFactory, ILogger<ChasePlayController> logger)
+        : this(httpClientFactory, logger, null!, null!, null!, null!)
+    {
+    }
+
+    /// <summary>
+    /// Registers an upstream HLS master playlist URL for the given media source ID.
     /// </summary>
     /// <param name="mediaSourceId">Media source ID.</param>
     /// <param name="upstreamUrl">Upstream master playlist URL.</param>
     /// <param name="runTimeTicks">Optional scheduled programme runtime in ticks.</param>
-    internal static void Register(string mediaSourceId, string upstreamUrl, long? runTimeTicks = null)
+    /// <param name="isLive"><c>true</c> for in-progress EVENT chase-play; <c>false</c> for finished VOD catch-up.</param>
+    internal static void Register(string mediaSourceId, string upstreamUrl, long? runTimeTicks = null, bool isLive = true)
     {
         if (!string.IsNullOrWhiteSpace(mediaSourceId) && !string.IsNullOrWhiteSpace(upstreamUrl))
         {
             double? runtimeSeconds = runTimeTicks is > 0
                 ? runTimeTicks.Value / (double)TimeSpan.TicksPerSecond
                 : null;
-            _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds);
+            _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds, isLive);
         }
     }
 
     /// <summary>
-    /// Proxies the upstream HLS EVENT master playlist for the requested in-progress catch-up item.
+    /// Proxies the registered HLS EVENT master playlist for an in-progress catch-up programme.
     /// </summary>
     /// <param name="id">The media source ID.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -81,59 +126,237 @@ public class ChasePlayController : ControllerBase
     [AllowAnonymous]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> GetMasterPlaylist([FromRoute] string id, CancellationToken cancellationToken)
-    {
-        if (!_routes.TryGetValue(id, out var entry))
-        {
-            return NotFound();
-        }
-
-        try
-        {
-            using var client = _httpClientFactory.CreateClient();
-            client.Timeout = TimeSpan.FromSeconds(15);
-            using var response = await client.GetAsync(entry.UpstreamUrl, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("Upstream chase-play master playlist returned {StatusCode} for {Id}", response.StatusCode, id);
-                return StatusCode((int)response.StatusCode);
-            }
-
-            var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            Response.Headers.CacheControl = "no-cache";
-            if (entry.RuntimeSeconds is > 0)
-            {
-                Response.Headers["X-ChasePlay-Runtime"] = entry.RuntimeSeconds.Value.ToString("F3", CultureInfo.InvariantCulture);
-                Response.Headers["Access-Control-Expose-Headers"] = "X-ChasePlay-Runtime";
-            }
-
-            return Content(content, "application/vnd.apple.mpegurl");
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Failed to proxy chase-play master playlist for {Id}", id);
-            return StatusCode(StatusCodes.Status502BadGateway);
-        }
-    }
+    public Task<IActionResult> GetMasterPlaylist([FromRoute] string id, CancellationToken cancellationToken)
+        => ProxyPlaylistAsync(id, includeRuntimeHeader: true, cancellationToken);
 
     /// <summary>
-    /// Returns metadata for a registered chase-play stream so webOS native HLS clients can query runtime.
+    /// Proxies the registered HLS VOD master playlist for a finished catch-up programme.
     /// </summary>
     /// <param name="id">The media source ID.</param>
-    /// <returns>JSON object containing runtimeSeconds.</returns>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The HLS master playlist.</returns>
+    [HttpGet("{id}/vod.m3u8")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public Task<IActionResult> GetVodPlaylist([FromRoute] string id, CancellationToken cancellationToken)
+        => ProxyPlaylistAsync(id, includeRuntimeHeader: false, cancellationToken);
+
+    /// <summary>
+    /// Returns metadata for a registered chase-play or VOD catch-up stream, including runtime,
+    /// matching Live TV channel, and the next programme when available.
+    /// </summary>
+    /// <param name="id">The media source ID.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>JSON metadata object.</returns>
     [HttpGet("{id}/info")]
     [AllowAnonymous]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public IActionResult GetInfo([FromRoute] string id)
+    public async Task<IActionResult> GetInfo([FromRoute] string id, CancellationToken cancellationToken = default)
     {
-        if (!_routes.TryGetValue(id, out var entry))
+        var hasRoute = _routes.TryGetValue(id, out var entry);
+        BaseItem? item = null;
+        CatchupItemRef progRef = default;
+        var isCatchupProgramme = false;
+
+        if (_libraryManager is not null && Guid.TryParse(id, out var itemGuid))
+        {
+            item = _libraryManager.GetItemById(itemGuid);
+            isCatchupProgramme = item is not null
+                && CatchupItemId.TryParse(item.ExternalId, out progRef)
+                && progRef.Kind == CatchupItemKind.Programme;
+        }
+
+        if (!hasRoute && !isCatchupProgramme)
         {
             return NotFound();
         }
 
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var isLive = entry is not null
+            ? entry.IsLive
+            : (isCatchupProgramme && progRef.StartUnix <= nowUnix && nowUnix < progRef.StopUnix);
+        double? runtimeSeconds = entry?.RuntimeSeconds
+            ?? (isCatchupProgramme && progRef.StopUnix > progRef.StartUnix
+                ? (double?)(progRef.StopUnix - progRef.StartUnix)
+                : (item?.RunTimeTicks is > 0 ? item.RunTimeTicks.Value / (double)TimeSpan.TicksPerSecond : null));
+
+        string? liveChannelItemId = null;
+        string? liveChannelName = null;
+        string? nextItemId = null;
+        string? nextItemName = null;
+
+        if (isCatchupProgramme)
+        {
+            var liveChannel = await FindLiveTvChannelForStreamAsync(progRef.ProviderIndex, progRef.StreamId, cancellationToken).ConfigureAwait(false);
+            if (liveChannel is not null)
+            {
+                liveChannelItemId = liveChannel.Id.ToString("N", CultureInfo.InvariantCulture);
+                liveChannelName = liveChannel.Name;
+            }
+
+            var nextProg = FindNextProgramme(progRef, nowUnix);
+            if (nextProg is null && nowUnix >= progRef.StopUnix - 120 && nowUnix <= progRef.StopUnix + 86400)
+            {
+                await EnsureTodayCatchupLoadedAsync(progRef.ProviderIndex, progRef.StreamId, cancellationToken).ConfigureAwait(false);
+                nextProg = FindNextProgramme(progRef, nowUnix);
+            }
+
+            if (nextProg is not null)
+            {
+                nextItemId = nextProg.Id.ToString("N", CultureInfo.InvariantCulture);
+                nextItemName = nextProg.Name;
+            }
+        }
+
         Response.Headers.CacheControl = "no-cache";
-        return Ok(new { runtimeSeconds = entry.RuntimeSeconds });
+        return Ok(new
+        {
+            runtimeSeconds,
+            isLive,
+            liveChannelItemId,
+            liveChannelName,
+            nextItemId,
+            nextItemName,
+        });
+    }
+
+    /// <summary>
+    /// Finds the currently airing Xtream Catch-up programme for a Live TV channel item ID,
+    /// materializing Today's catch-up folder on demand when it has not been browsed yet.
+    /// </summary>
+    /// <param name="channelItemId">The Jellyfin LiveTvChannel item ID.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>JSON object with channel info and optional currently airing programme.</returns>
+    [HttpGet("channel/{channelItemId}/current")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetCurrentChannelCatchup([FromRoute] string channelItemId, CancellationToken cancellationToken = default)
+    {
+        if (_libraryManager is null || !Guid.TryParse(channelItemId, out var channelGuid))
+        {
+            return NotFound();
+        }
+
+        if (_libraryManager.GetItemById(channelGuid) is not LiveTvChannel tvChannel)
+        {
+            return NotFound();
+        }
+
+        var mapped = await ResolveStreamForLiveTvChannelAsync(tvChannel, cancellationToken).ConfigureAwait(false);
+        object? current = null;
+
+        if (mapped is var (providerIndex, streamId))
+        {
+            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var match = FindCurrentProgramme(providerIndex, streamId, nowUnix);
+            if (match is null)
+            {
+                await EnsureTodayCatchupLoadedAsync(providerIndex, streamId, cancellationToken).ConfigureAwait(false);
+                match = FindCurrentProgramme(providerIndex, streamId, nowUnix);
+            }
+
+            if (match is var (progItem, progRef))
+            {
+                current = new
+                {
+                    itemId = progItem.Id.ToString("N", CultureInfo.InvariantCulture),
+                    name = progItem.Name,
+                    elapsedSeconds = Math.Max(0, nowUnix - progRef.StartUnix),
+                    runtimeSeconds = Math.Max(0, progRef.StopUnix - progRef.StartUnix),
+                };
+            }
+
+            _logger.LogInformation(
+                "Resolved Live TV channel {ChannelName} ({ChannelId}) -> stream {StreamId}, current={CurrentName}",
+                tvChannel.Name,
+                tvChannel.Id,
+                streamId,
+                match?.Item.Name ?? "none");
+        }
+        else
+        {
+            _logger.LogDebug("Could not map Live TV channel {ChannelName} ({ChannelId}) to a catch-up stream", tvChannel.Name, tvChannel.Id);
+        }
+
+        Response.Headers.CacheControl = "no-cache";
+        return Ok(new
+        {
+            channelItemId = tvChannel.Id.ToString("N", CultureInfo.InvariantCulture),
+            channelName = tvChannel.Name,
+            current,
+        });
+    }
+
+    /// <summary>
+    /// Switches the caller's active Jellyfin playback session to a Live TV channel or catch-up programme.
+    /// </summary>
+    /// <param name="request">Target item ID, optional start position ticks, and optional device ID.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>204 No Content when dispatched.</returns>
+    [HttpPost("switch")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> SwitchPlayback([FromBody] ChasePlaySwitchRequest request, CancellationToken cancellationToken = default)
+    {
+        if (_libraryManager is null || _sessionManager is null || request is null || !Guid.TryParse(request.ItemId, out var targetGuid))
+        {
+            return BadRequest();
+        }
+
+        var target = _libraryManager.GetItemById(targetGuid);
+        if (target is null)
+        {
+            _logger.LogWarning("ChasePlay switch rejected: target item {ItemId} not found", request.ItemId);
+            return NotFound();
+        }
+
+        bool isAllowedTarget = target is LiveTvChannel
+            || (CatchupItemId.TryParse(target.ExternalId, out var targetRef) && targetRef.Kind == CatchupItemKind.Programme);
+        if (!isAllowedTarget)
+        {
+            _logger.LogWarning("ChasePlay switch rejected: item {ItemId} ({Name}) is neither LiveTvChannel nor catch-up programme", request.ItemId, target.Name);
+            return BadRequest();
+        }
+
+        var userId = GetCallerUserId();
+        var deviceId = DecodeDeviceId(!string.IsNullOrWhiteSpace(request.DeviceId)
+            ? request.DeviceId
+            : ExtractDeviceId(Request));
+
+        var session = FindCallerSession(userId, deviceId);
+        if (session is null)
+        {
+            _logger.LogWarning("ChasePlay switch failed: no matching session for user {UserId}, deviceId {DeviceId}", userId, deviceId ?? "none");
+            return NotFound();
+        }
+
+        var startTicks = request.StartPositionTicks is > 0 ? request.StartPositionTicks.Value : 0;
+        _logger.LogInformation(
+            "ChasePlay switching session {DeviceName} ({SessionId}) to {TargetName} ({TargetId}) at {StartTicks} ticks",
+            session.DeviceName,
+            session.Id,
+            target.Name,
+            targetGuid,
+            startTicks);
+
+        await _sessionManager.SendPlayCommand(
+            session.Id,
+            session.Id,
+            new PlayRequest
+            {
+                PlayCommand = PlayCommand.PlayNow,
+                ItemIds = new[] { targetGuid },
+                StartPositionTicks = startTicks,
+                ControllingUserId = session.UserId,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return NoContent();
     }
 
     /// <summary>
@@ -159,5 +382,385 @@ public class ChasePlayController : ControllerBase
         return Content(script, "application/javascript; charset=utf-8");
     }
 
-    private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds);
+    private static bool TryParseXtreamExternalId(string? externalId, out int providerIndex, out int streamId)
+    {
+        providerIndex = 0;
+        streamId = 0;
+        if (string.IsNullOrEmpty(externalId) || !externalId.StartsWith(XtreamPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var part = externalId.AsSpan(XtreamPrefix.Length);
+        var sep = part.IndexOf('_');
+        if (sep < 0)
+        {
+            return int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out streamId);
+        }
+
+        return int.TryParse(part[..sep], NumberStyles.None, CultureInfo.InvariantCulture, out providerIndex)
+            && int.TryParse(part[(sep + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out streamId);
+    }
+
+    private static string NormalizeChannelName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return string.Empty;
+        }
+
+        var cleaned = name.Trim();
+        while (true)
+        {
+            var next = _qualitySuffixRegex.Replace(cleaned, string.Empty).Trim();
+            if (string.Equals(next, cleaned, StringComparison.Ordinal))
+            {
+                return cleaned.ToUpperInvariant();
+            }
+
+            cleaned = next;
+        }
+    }
+
+    private static string? DecodeDeviceId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Uri.UnescapeDataString(raw.Trim());
+        }
+        catch (UriFormatException)
+        {
+            return raw.Trim();
+        }
+    }
+
+    private string? ExtractDeviceId(HttpRequest request)
+    {
+        var claimDeviceId = User?.FindFirst("Jellyfin-DeviceId")?.Value;
+        if (!string.IsNullOrWhiteSpace(claimDeviceId))
+        {
+            return DecodeDeviceId(claimDeviceId);
+        }
+
+        foreach (var header in new[] { request.Headers.Authorization.ToString(), request.Headers["X-Emby-Authorization"].ToString() })
+        {
+            if (string.IsNullOrEmpty(header))
+            {
+                continue;
+            }
+
+            var match = _deviceIdRegex.Match(header);
+            if (match.Success)
+            {
+                return DecodeDeviceId(match.Groups[1].Value);
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<IActionResult> ProxyPlaylistAsync(string id, bool includeRuntimeHeader, CancellationToken cancellationToken)
+    {
+        if (!_routes.TryGetValue(id, out var entry))
+        {
+            return NotFound();
+        }
+
+        try
+        {
+            using var client = _httpClientFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(15);
+            using var response = await client.GetAsync(entry.UpstreamUrl, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Upstream catch-up HLS master playlist returned {StatusCode} for {Id}", response.StatusCode, id);
+                return StatusCode((int)response.StatusCode);
+            }
+
+            var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            Response.Headers.CacheControl = "no-cache";
+            if (includeRuntimeHeader && entry.IsLive && entry.RuntimeSeconds is > 0)
+            {
+                Response.Headers["X-ChasePlay-Runtime"] = entry.RuntimeSeconds.Value.ToString("F3", CultureInfo.InvariantCulture);
+                Response.Headers["Access-Control-Expose-Headers"] = "X-ChasePlay-Runtime";
+            }
+
+            return Content(content, "application/vnd.apple.mpegurl");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to proxy catch-up HLS master playlist for {Id}", id);
+            return StatusCode(StatusCodes.Status502BadGateway);
+        }
+    }
+
+    private async Task EnsureTodayCatchupLoadedAsync(int providerIndex, int streamId, CancellationToken cancellationToken)
+    {
+        if (_libraryManager is null || _channelManager is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var catchupChannels = _libraryManager.GetItemList(new InternalItemsQuery
+            {
+                IncludeItemTypes = new[] { BaseItemKind.Channel },
+                Name = XtreamCatchupChannel.ChannelDisplayName,
+                Limit = 1,
+            });
+            var catchupChannel = catchupChannels.Count > 0 ? catchupChannels[0] : null;
+            if (catchupChannel is null)
+            {
+                return;
+            }
+
+            var progress = new Progress<double>();
+            var channelExternalId = CatchupItemId.ForChannel(providerIndex, streamId);
+            var level1 = await _channelManager.GetChannelItemsInternal(
+                new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id } },
+                progress,
+                cancellationToken).ConfigureAwait(false);
+            var channelFolder = level1.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, channelExternalId, StringComparison.Ordinal));
+            if (channelFolder is null)
+            {
+                return;
+            }
+
+            var todayExternalId = CatchupItemId.ForDay(providerIndex, streamId, 0);
+            var level2 = await _channelManager.GetChannelItemsInternal(
+                new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = channelFolder.Id },
+                progress,
+                cancellationToken).ConfigureAwait(false);
+            var todayFolder = level2.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, todayExternalId, StringComparison.Ordinal));
+            if (todayFolder is null)
+            {
+                return;
+            }
+
+            await _channelManager.GetChannelItemsInternal(
+                new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = todayFolder.Id },
+                progress,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to auto-load today's catch-up folder for provider {Provider} stream {StreamId}", providerIndex, streamId);
+        }
+    }
+
+    private Guid GetCallerUserId()
+    {
+        foreach (var claimType in new[] { "Jellyfin-UserId", ClaimTypes.NameIdentifier })
+        {
+            var raw = User?.FindFirst(claimType)?.Value;
+            if (Guid.TryParse(raw, out var parsed))
+            {
+                return parsed;
+            }
+        }
+
+        return Guid.Empty;
+    }
+
+    private SessionInfo? FindCallerSession(Guid userId, string? deviceId)
+    {
+        if (_sessionManager is null)
+        {
+            return null;
+        }
+
+        if (userId == Guid.Empty && string.IsNullOrWhiteSpace(deviceId))
+        {
+            return null;
+        }
+
+        var candidates = _sessionManager.Sessions
+            .Where(s => userId == Guid.Empty || s.UserId == userId)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            var exact = candidates.FirstOrDefault(s => string.Equals(s.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+            {
+                return exact;
+            }
+
+            if (userId == Guid.Empty)
+            {
+                return null;
+            }
+        }
+
+        return candidates
+            .Where(s => s.NowPlayingItem is not null)
+            .OrderByDescending(s => s.LastActivityDate)
+            .FirstOrDefault()
+            ?? candidates
+                .OrderByDescending(s => s.LastActivityDate)
+                .FirstOrDefault();
+    }
+
+    private BaseItem[] GetCatchupProgrammeItems()
+    {
+        if (_libraryManager is null)
+        {
+            return Array.Empty<BaseItem>();
+        }
+
+        var catchupChannels = _libraryManager.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = new[] { BaseItemKind.Channel },
+            Name = XtreamCatchupChannel.ChannelDisplayName,
+            Limit = 1,
+        });
+        var catchupChannel = catchupChannels.Count > 0 ? catchupChannels[0] : null;
+
+        var query = catchupChannel is not null
+            ? new InternalItemsQuery
+            {
+                ChannelIds = new[] { catchupChannel.Id },
+                IncludeItemTypes = new[] { BaseItemKind.Video },
+                Recursive = true,
+            }
+            : new InternalItemsQuery
+            {
+                IncludeItemTypes = new[] { BaseItemKind.Video },
+            };
+
+        return _libraryManager.GetItemList(query).ToArray();
+    }
+
+    private (BaseItem Item, CatchupItemRef Ref)? FindCurrentProgramme(int providerIndex, int streamId, long nowUnix)
+    {
+        foreach (var item in GetCatchupProgrammeItems())
+        {
+            if (CatchupItemId.TryParse(item.ExternalId, out var r)
+                && r.Kind == CatchupItemKind.Programme
+                && r.ProviderIndex == providerIndex
+                && r.StreamId == streamId
+                && r.StartUnix <= nowUnix
+                && nowUnix < r.StopUnix)
+            {
+                return (item, r);
+            }
+        }
+
+        return null;
+    }
+
+    private BaseItem? FindNextProgramme(CatchupItemRef currentRef, long nowUnix)
+    {
+        BaseItem? best = null;
+        long bestStart = long.MaxValue;
+        foreach (var item in GetCatchupProgrammeItems())
+        {
+            if (CatchupItemId.TryParse(item.ExternalId, out var r)
+                && r.Kind == CatchupItemKind.Programme
+                && r.ProviderIndex == currentRef.ProviderIndex
+                && r.StreamId == currentRef.StreamId
+                && r.StartUnix >= currentRef.StopUnix - 60
+                && r.StartUnix <= currentRef.StopUnix + 600
+                && r.StartUnix <= nowUnix
+                && r.StartUnix < bestStart)
+            {
+                best = item;
+                bestStart = r.StartUnix;
+            }
+        }
+
+        return best;
+    }
+
+    private async Task<(int ProviderIndex, int StreamId)?> ResolveStreamForLiveTvChannelAsync(LiveTvChannel tvChannel, CancellationToken cancellationToken)
+    {
+        if (TryParseXtreamExternalId(tvChannel.ExternalId, out var pi, out var sid))
+        {
+            return (pi, sid);
+        }
+
+        if (_liveTvService is null)
+        {
+            return null;
+        }
+
+        var normalizedTarget = NormalizeChannelName(tvChannel.Name);
+        if (string.IsNullOrEmpty(normalizedTarget))
+        {
+            return null;
+        }
+
+        var config = Plugin.Instance?.Configuration;
+        var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var ch in channels)
+        {
+            var cleaned = config is not null
+                ? ChannelNameCleaner.CleanChannelName(ch.Name, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
+                : ch.Name;
+            if (string.Equals(NormalizeChannelName(cleaned), normalizedTarget, StringComparison.Ordinal)
+                || string.Equals(NormalizeChannelName(ch.Name), normalizedTarget, StringComparison.Ordinal))
+            {
+                return (ch.ProviderIndex, ch.StreamId);
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<LiveTvChannel?> FindLiveTvChannelForStreamAsync(int providerIndex, int streamId, CancellationToken cancellationToken)
+    {
+        if (_libraryManager is null)
+        {
+            return null;
+        }
+
+        var tvChannels = _libraryManager.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = new[] { BaseItemKind.LiveTvChannel },
+        }).OfType<LiveTvChannel>().ToList();
+
+        foreach (var tvChannel in tvChannels)
+        {
+            if (TryParseXtreamExternalId(tvChannel.ExternalId, out var pi, out var sid)
+                && pi == providerIndex
+                && sid == streamId)
+            {
+                return tvChannel;
+            }
+        }
+
+        if (_liveTvService is null)
+        {
+            return null;
+        }
+
+        var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
+        var match = channels.FirstOrDefault(c => c.ProviderIndex == providerIndex && c.StreamId == streamId);
+        if (match is null)
+        {
+            return null;
+        }
+
+        var config = Plugin.Instance?.Configuration;
+        var cleaned = config is not null
+            ? ChannelNameCleaner.CleanChannelName(match.Name, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
+            : match.Name;
+        var normCleaned = NormalizeChannelName(cleaned);
+        var normRaw = NormalizeChannelName(match.Name);
+
+        return tvChannels.FirstOrDefault(tc =>
+        {
+            var normTv = NormalizeChannelName(tc.Name);
+            return string.Equals(normTv, normCleaned, StringComparison.Ordinal)
+                || string.Equals(normTv, normRaw, StringComparison.Ordinal);
+        });
+    }
+
+    private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds, bool IsLive);
 }

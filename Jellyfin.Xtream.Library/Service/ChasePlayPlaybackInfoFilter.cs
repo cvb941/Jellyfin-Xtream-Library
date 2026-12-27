@@ -24,8 +24,8 @@ using Microsoft.AspNetCore.Mvc.Filters;
 namespace Jellyfin.Xtream.Library.Service;
 
 /// <summary>
-/// Rewrites PlaybackInfo responses for in-progress catch-up HLS chase-play sources so clients
-/// stream the provider's HLS EVENT manifest directly via <see cref="ChasePlayController"/>
+/// Rewrites PlaybackInfo responses for catch-up HLS sources (in-progress EVENT chase-play
+/// and finished VOD timeshift) so clients stream directly via <see cref="ChasePlayController"/>
 /// instead of spawning an FFmpeg remux session.
 /// </summary>
 public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
@@ -39,7 +39,6 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
             foreach (var source in response.MediaSources)
             {
                 if (!string.Equals(source.Container, "hls", StringComparison.OrdinalIgnoreCase)
-                    || !source.IsInfiniteStream
                     || string.IsNullOrWhiteSpace(source.Id)
                     || string.IsNullOrWhiteSpace(source.Path)
                     || !source.Path.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
@@ -47,13 +46,23 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
                     continue;
                 }
 
-                ChasePlayController.Register(source.Id, source.Path, source.RunTimeTicks);
+                bool isChasePlay = source.IsInfiniteStream;
+                bool isCatchupVodHls = !source.IsInfiniteStream
+                    && source.Path.Contains("/timeshift/", StringComparison.OrdinalIgnoreCase);
+                if (!isChasePlay && !isCatchupVodHls)
+                {
+                    continue;
+                }
+
+                ChasePlayController.Register(source.Id, source.Path, source.RunTimeTicks, isChasePlay);
                 source.SupportsDirectPlay = false;
                 source.SupportsDirectStream = false;
                 source.SupportsTranscoding = true;
                 source.TranscodingSubProtocol = MediaStreamProtocol.hls;
                 source.TranscodingContainer = "mp4";
-                source.TranscodingUrl = $"/XtreamLibrary/ChasePlay/{source.Id}/master.m3u8";
+                source.TranscodingUrl = isChasePlay
+                    ? $"/XtreamLibrary/ChasePlay/{source.Id}/master.m3u8"
+                    : $"/XtreamLibrary/ChasePlay/{source.Id}/vod.m3u8";
             }
         }
 

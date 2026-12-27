@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,8 +11,15 @@ using FluentAssertions;
 using Jellyfin.Data.Enums;
 using Jellyfin.Xtream.Library.Api;
 using Jellyfin.Xtream.Library.Service;
+using MediaBrowser.Controller.Channels;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.LiveTv;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.MediaInfo;
+using MediaBrowser.Model.Querying;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Abstractions;
@@ -76,36 +84,79 @@ public class ChasePlayOsdTests
         content.Content.Should().Contain("#EXTM3U");
         controller.Response.Headers.ContainsKey("X-ChasePlay-Runtime").Should().BeFalse();
 
-        var ok = controller.GetInfo(id).Should().BeOfType<OkObjectResult>().Subject;
-        ok.Value.Should().BeEquivalentTo(new { runtimeSeconds = (double?)null });
+        var ok = (await controller.GetInfo(id)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)null,
+            isLive = true,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)null,
+            nextItemName = (string?)null,
+        });
     }
 
     [Fact]
-    public async Task PlaybackInfoFilter_RegistersChasePlayRouteWithRunTimeTicks()
+    public async Task GetVodPlaylist_OmitsRuntimeHeaderEvenWhenRegisteredWithRuntime()
+    {
+        var handler = new StubMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("#EXTM3U\n", Encoding.UTF8, "application/vnd.apple.mpegurl"),
+        });
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(new HttpClient(handler));
+
+        var id = "vod-test-" + Guid.NewGuid().ToString("N");
+        ChasePlayController.Register(id, "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-27:10-00/4044.m3u8", 3600 * TimeSpan.TicksPerSecond, isLive: false);
+
+        var controller = new ChasePlayController(factory.Object, NullLogger<ChasePlayController>.Instance)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var result = await controller.GetVodPlaylist(id, CancellationToken.None);
+
+        var content = result.Should().BeOfType<ContentResult>().Subject;
+        content.ContentType.Should().Be("application/vnd.apple.mpegurl");
+        content.Content.Should().Contain("#EXTM3U");
+        controller.Response.Headers.ContainsKey("X-ChasePlay-Runtime").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PlaybackInfoFilter_RegistersChasePlayAndTimeshiftVodRoutes()
     {
         var chaseId = "filter-chase-" + Guid.NewGuid().ToString("N");
-        var completedId = "filter-completed-" + Guid.NewGuid().ToString("N");
+        var vodCatchupId = "filter-vod-" + Guid.NewGuid().ToString("N");
+        var nonTimeshiftVodId = "filter-other-" + Guid.NewGuid().ToString("N");
 
         var chaseSource = new MediaSourceInfo
         {
             Id = chaseId,
             Container = "hls",
             IsInfiniteStream = true,
-            Path = "http://127.0.0.1:5050/live.m3u8",
+            Path = "http://127.0.0.1:5050/timeshift/u/p/90/2026-12-27:16-00/4044.m3u8",
             RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
         };
-        var completedSource = new MediaSourceInfo
+        var vodCatchupSource = new MediaSourceInfo
         {
-            Id = completedId,
+            Id = vodCatchupId,
             Container = "hls",
             IsInfiniteStream = false,
-            Path = "http://127.0.0.1:5050/vod.m3u8",
+            Path = "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-27:10-00/4044.m3u8",
+            RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
+        };
+        var nonTimeshiftVodSource = new MediaSourceInfo
+        {
+            Id = nonTimeshiftVodId,
+            Container = "hls",
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/vod/movie.m3u8",
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
 
         var response = new PlaybackInfoResponse
         {
-            MediaSources = [chaseSource, completedSource],
+            MediaSources = [chaseSource, vodCatchupSource, nonTimeshiftVodSource],
         };
 
         var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), new ActionDescriptor());
@@ -136,7 +187,11 @@ public class ChasePlayOsdTests
         chaseSource.SupportsTranscoding.Should().BeTrue();
         chaseSource.TranscodingSubProtocol.Should().Be(MediaStreamProtocol.hls);
 
-        completedSource.TranscodingUrl.Should().BeNull();
+        vodCatchupSource.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{vodCatchupId}/vod.m3u8");
+        vodCatchupSource.SupportsDirectPlay.Should().BeFalse();
+        vodCatchupSource.SupportsTranscoding.Should().BeTrue();
+
+        nonTimeshiftVodSource.TranscodingUrl.Should().BeNull();
 
         var factory = new Mock<IHttpClientFactory>();
         var controller = new ChasePlayController(factory.Object, NullLogger<ChasePlayController>.Instance)
@@ -144,9 +199,212 @@ public class ChasePlayOsdTests
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };
 
-        var ok = controller.GetInfo(chaseId).Should().BeOfType<OkObjectResult>().Subject;
-        ok.Value.Should().BeEquivalentTo(new { runtimeSeconds = (double?)5400.0 });
-        controller.GetInfo(completedId).Should().BeOfType<NotFoundResult>();
+        var okChase = (await controller.GetInfo(chaseId)).Should().BeOfType<OkObjectResult>().Subject;
+        okChase.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)5400.0,
+            isLive = true,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)null,
+            nextItemName = (string?)null,
+        });
+
+        var okVod = (await controller.GetInfo(vodCatchupId)).Should().BeOfType<OkObjectResult>().Subject;
+        okVod.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)3600.0,
+            isLive = false,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)null,
+            nextItemName = (string?)null,
+        });
+
+        (await controller.GetInfo(nonTimeshiftVodId)).Should().BeOfType<NotFoundResult>();
+    }
+
+    [Fact]
+    public async Task GetCurrentChannelCatchup_ReturnsCurrentlyAiringProgramme()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var channelId = Guid.NewGuid();
+        var progId = Guid.NewGuid();
+
+        var tvChannel = new LiveTvChannel
+        {
+            Id = channelId,
+            Name = "Jednotka HD",
+            ExternalId = "xtream_4099",
+        };
+        var currentProg = new Video
+        {
+            Id = progId,
+            Name = "27.12. 17:15 Sissi",
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, nowUnix - 600, nowUnix + 1800),
+        };
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(channelId)).Returns(tvChannel);
+        libraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) =>
+                q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Video
+                    ? new List<BaseItem> { currentProg }
+                    : new List<BaseItem>());
+
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetCurrentChannelCatchup(channelId.ToString("N"))).Should().BeOfType<OkObjectResult>().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(ok.Value);
+        json.Should().Contain(progId.ToString("N"));
+        json.Should().Contain("27.12. 17:15 Sissi");
+
+        (await controller.GetCurrentChannelCatchup(Guid.NewGuid().ToString("N"))).Should().BeOfType<NotFoundResult>();
+    }
+
+    [Fact]
+    public async Task SwitchPlayback_DispatchesPlayNowToMatchingUserSession()
+    {
+        var userId = Guid.NewGuid();
+        var targetId = Guid.NewGuid();
+        var nonCatchupId = Guid.NewGuid();
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(targetId)).Returns(new Video
+        {
+            Id = targetId,
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, 1700000000, 1700003600),
+        });
+        libraryManager.Setup(m => m.GetItemById(nonCatchupId)).Returns(new Video
+        {
+            Id = nonCatchupId,
+            ExternalId = "regular-movie",
+        });
+
+        var session = new SessionInfo(new Mock<ISessionManager>().Object, NullLogger.Instance)
+        {
+            Id = "sess-1",
+            UserId = userId,
+            DeviceId = "dev-tv",
+        };
+        var sessionManager = new Mock<ISessionManager>();
+        sessionManager.SetupGet(m => m.Sessions).Returns(new[] { session });
+
+        var httpCtx = new DefaultHttpContext();
+        httpCtx.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", userId.ToString()) }, "Test"));
+
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            sessionManager.Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = httpCtx },
+        };
+
+        var result = await controller.SwitchPlayback(new ChasePlaySwitchRequest
+        {
+            ItemId = targetId.ToString("N"),
+            StartPositionTicks = 123_000_000,
+            DeviceId = "dev-tv",
+        });
+
+        result.Should().BeOfType<NoContentResult>();
+        sessionManager.Verify(
+            m => m.SendPlayCommand(
+                "sess-1",
+                "sess-1",
+                It.Is<PlayRequest>(r =>
+                    r.PlayCommand == PlayCommand.PlayNow
+                    && r.ItemIds.Length == 1
+                    && r.ItemIds[0] == targetId
+                    && r.StartPositionTicks == 123_000_000),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+
+        var bad = await controller.SwitchPlayback(new ChasePlaySwitchRequest { ItemId = nonCatchupId.ToString("N") });
+        bad.Should().BeOfType<BadRequestResult>();
+    }
+
+    [Fact]
+    public async Task GetInfo_IncludesLiveChannelAndNextProgrammeWhenAvailable()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var id = Guid.NewGuid().ToString("N");
+        var progGuid = Guid.Parse(id);
+        var nextGuid = Guid.NewGuid();
+        var liveGuid = Guid.NewGuid();
+
+        var curProg = new Video
+        {
+            Id = progGuid,
+            Name = "27.12. 17:00 Správy",
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, nowUnix - 1800, nowUnix - 60),
+        };
+        var nextProg = new Video
+        {
+            Id = nextGuid,
+            Name = "27.12. 17:30 Počasie",
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, nowUnix - 60, nowUnix + 1800),
+        };
+        var liveChannel = new LiveTvChannel
+        {
+            Id = liveGuid,
+            Name = "Jednotka HD",
+            ExternalId = "xtream_4099",
+        };
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(progGuid)).Returns(curProg);
+        libraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) =>
+            {
+                if (q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.LiveTvChannel)
+                {
+                    return new List<BaseItem> { liveChannel };
+                }
+
+                if (q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Video)
+                {
+                    return new List<BaseItem> { curProg, nextProg };
+                }
+
+                return new List<BaseItem>();
+            });
+
+        ChasePlayController.Register(id, "http://127.0.0.1:5050/test.m3u8", 1740 * TimeSpan.TicksPerSecond, isLive: true);
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetInfo(id)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)1740.0,
+            isLive = true,
+            liveChannelItemId = (string?)liveGuid.ToString("N"),
+            liveChannelName = (string?)"Jednotka HD",
+            nextItemId = (string?)nextGuid.ToString("N"),
+            nextItemName = (string?)"27.12. 17:30 Počasie",
+        });
     }
 
     [Fact]
@@ -171,6 +429,15 @@ public class ChasePlayOsdTests
         content.Content.Should().Contain("currentTime");
         content.Content.Should().Contain("xtream-chaseplay-btn-start");
         content.Content.Should().Contain("xtream-chaseplay-btn-live");
+        content.Content.Should().Contain("xtream-livetv-btn-start");
+        content.Content.Should().Contain("xtream-livetv-btn-timeshift");
+        content.Content.Should().Contain("xtream-chaseplay-next-bar");
+        content.Content.Should().Contain("vod\\.m3u8");
+        content.Content.Should().Contain("activateVod");
+        content.Content.Should().Contain("VIDEO_LIVE_ID_RE");
+        content.Content.Should().Contain("isUpdatingOverlay");
+        content.Content.Should().Contain("jellyfin_credentials");
+        content.Content.Should().Contain("/switch");
         content.Content.Should().Contain("ensureOsdButtons");
         content.Content.Should().Contain("Start over");
         content.Content.Should().Contain("getStrings");
@@ -299,7 +566,7 @@ public class ChasePlayOsdTests
     }
 
     [Fact]
-    public void GetInfo_ReturnsRuntimeSecondsOrNotFound()
+    public async Task GetInfo_ReturnsRuntimeSecondsOrNotFound()
     {
         var factory = new Mock<IHttpClientFactory>();
         var id = "info-test-" + Guid.NewGuid().ToString("N");
@@ -310,11 +577,281 @@ public class ChasePlayOsdTests
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };
 
-        var ok = controller.GetInfo(id).Should().BeOfType<OkObjectResult>().Subject;
-        ok.Value.Should().BeEquivalentTo(new { runtimeSeconds = (double?)3600.0 });
+        var ok = (await controller.GetInfo(id)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)3600.0,
+            isLive = true,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)null,
+            nextItemName = (string?)null,
+        });
         controller.Response.Headers.CacheControl.ToString().Should().Be("no-cache");
 
-        controller.GetInfo("missing-" + id).Should().BeOfType<NotFoundResult>();
+        (await controller.GetInfo("missing-" + id)).Should().BeOfType<NotFoundResult>();
+    }
+
+
+    [Fact]
+    public async Task GetCurrentChannelCatchup_LoadsTodayFolderViaChannelManagerWhenNotCachedInDb()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var channelId = Guid.NewGuid();
+        var catchupChannelId = Guid.NewGuid();
+        var chFolderId = Guid.NewGuid();
+        var todayFolderId = Guid.NewGuid();
+        var progId = Guid.NewGuid();
+
+        var tvChannel = new LiveTvChannel { Id = channelId, Name = "Markíza HD", ExternalId = "xtream_4044" };
+        var catchupRoot = new Channel { Id = catchupChannelId, Name = XtreamCatchupChannel.ChannelDisplayName };
+        var chFolder = new Folder { Id = chFolderId, ExternalId = CatchupItemId.ForChannel(0, 4044), Name = "Markíza" };
+        var todayFolder = new Folder { Id = todayFolderId, ExternalId = CatchupItemId.ForDay(0, 4044, 0), Name = "2026-12-27 (Today, ne)" };
+        var currentProg = new Video
+        {
+            Id = progId,
+            Name = "27.12. 18:00 Film",
+            ExternalId = CatchupItemId.ForProgramme(0, 4044, nowUnix - 300, nowUnix + 3300),
+        };
+
+        var loadedToday = false;
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(channelId)).Returns(tvChannel);
+        libraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) =>
+            {
+                if (q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Channel)
+                {
+                    return new List<BaseItem> { catchupRoot };
+                }
+
+                if (q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Video)
+                {
+                    return loadedToday ? new List<BaseItem> { currentProg } : new List<BaseItem>();
+                }
+
+                return new List<BaseItem>();
+            });
+
+        var channelManager = new Mock<IChannelManager>();
+        channelManager.Setup(m => m.GetChannelItemsInternal(It.IsAny<InternalItemsQuery>(), It.IsAny<IProgress<double>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((InternalItemsQuery q, IProgress<double> _, CancellationToken _) =>
+            {
+                if (q.ParentId == Guid.Empty)
+                {
+                    return new QueryResult<BaseItem>(new[] { chFolder });
+                }
+
+                if (q.ParentId == chFolderId)
+                {
+                    return new QueryResult<BaseItem>(new[] { todayFolder });
+                }
+
+                if (q.ParentId == todayFolderId)
+                {
+                    loadedToday = true;
+                    return new QueryResult<BaseItem>(new[] { currentProg });
+                }
+
+                return new QueryResult<BaseItem>(Array.Empty<BaseItem>());
+            });
+
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            channelManager.Object)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetCurrentChannelCatchup(channelId.ToString("N"))).Should().BeOfType<OkObjectResult>().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(ok.Value);
+        json.Should().Contain(progId.ToString("N"));
+        json.Should().Contain("27.12. 18:00 Film");
+        loadedToday.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task GetInfo_ForFinishedVodReturnsNextProgramme()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var id = Guid.NewGuid().ToString("N");
+        var progGuid = Guid.Parse(id);
+        var nextGuid = Guid.NewGuid();
+
+        var curProg = new Video
+        {
+            Id = progGuid,
+            Name = "27.12. 14:00 Prvy",
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, nowUnix - 7200, nowUnix - 3600),
+        };
+        var nextProg = new Video
+        {
+            Id = nextGuid,
+            Name = "27.12. 15:00 Druhy",
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, nowUnix - 3600, nowUnix - 600),
+        };
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(progGuid)).Returns(curProg);
+        libraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) =>
+                q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Video
+                    ? new List<BaseItem> { curProg, nextProg }
+                    : new List<BaseItem>());
+
+        ChasePlayController.Register(id, "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-27:14-00/4099.m3u8", 3600 * TimeSpan.TicksPerSecond, isLive: false);
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetInfo(id)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)3600.0,
+            isLive = false,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)nextGuid.ToString("N"),
+            nextItemName = (string?)"27.12. 15:00 Druhy",
+        });
+    }
+
+
+    [Fact]
+    public async Task SwitchPlayback_DecodesDeviceIdAndDoesNotHijackOtherSessionWhenUserEmpty()
+    {
+        var otherUserId = Guid.NewGuid();
+        var targetId = Guid.NewGuid();
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(targetId)).Returns(new Video
+        {
+            Id = targetId,
+            ExternalId = CatchupItemId.ForProgramme(0, 4099, 1700000000, 1700003600),
+        });
+
+        var otherSession = new SessionInfo(new Mock<ISessionManager>().Object, NullLogger.Instance)
+        {
+            Id = "sess-other",
+            UserId = otherUserId,
+            DeviceId = "dev=1",
+        };
+        var sessionManager = new Mock<ISessionManager>();
+        sessionManager.SetupGet(m => m.Sessions).Returns(new[] { otherSession });
+
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            sessionManager.Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        // Unknown device + empty userId MUST return 404 (never hijack another user's session).
+        var miss = await controller.SwitchPlayback(new ChasePlaySwitchRequest
+        {
+            ItemId = targetId.ToString("N"),
+            DeviceId = "nonexistent-device",
+        });
+        miss.Should().BeOfType<NotFoundResult>();
+        sessionManager.Verify(m => m.SendPlayCommand(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<PlayRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        // URL-encoded DeviceId matches session with decoded value "dev=1".
+        var hit = await controller.SwitchPlayback(new ChasePlaySwitchRequest
+        {
+            ItemId = targetId.ToString("N"),
+            DeviceId = "dev%3D1",
+        });
+        hit.Should().BeOfType<NoContentResult>();
+        sessionManager.Verify(m => m.SendPlayCommand("sess-other", "sess-other", It.IsAny<PlayRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetInfo_UnregisteredCatchupProgrammeInLibrary_ReturnsMetadataAndNextProgramme()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var progGuid = Guid.NewGuid();
+        var nextGuid = Guid.NewGuid();
+        var id = progGuid.ToString("N");
+
+        var curProg = new Video
+        {
+            Id = progGuid,
+            Name = "27.12. 12:00 Predchadzajuci",
+            ExternalId = CatchupItemId.ForProgramme(0, 4123, nowUnix - 7200, nowUnix - 3600),
+        };
+        var nextProg = new Video
+        {
+            Id = nextGuid,
+            Name = "27.12. 13:00 Nasledujuci",
+            ExternalId = CatchupItemId.ForProgramme(0, 4123, nowUnix - 3600, nowUnix - 600),
+        };
+
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(m => m.GetItemById(progGuid)).Returns(curProg);
+        libraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) =>
+                q.IncludeItemTypes.Length == 1 && q.IncludeItemTypes[0] == BaseItemKind.Video
+                    ? new List<BaseItem> { curProg, nextProg }
+                    : new List<BaseItem>());
+
+        var controller = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            libraryManager.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            null!)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetInfo(id)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)3600.0,
+            isLive = false,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)nextGuid.ToString("N"),
+            nextItemName = (string?)"27.12. 13:00 Nasledujuci",
+        });
+    }
+
+    [Fact]
+    public void GetOsdScript_ContainsLocalPlayDispatchAutoNextAndDetailNextButton()
+    {
+        var factory = new Mock<IHttpClientFactory>();
+        var controller = new ChasePlayController(factory.Object, NullLogger<ChasePlayController>.Instance)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var result = controller.GetOsdScript();
+
+        var content = result.Should().BeOfType<ContentResult>().Subject;
+        content.Content.Should().Contain("subscriptions");
+        content.Content.Should().Contain("PlayNow");
+        content.Content.Should().Contain("xtream-chaseplay-btn-cancel");
+        content.Content.Should().Contain("xtream-detail-btn-next");
+        content.Content.Should().NotContain("?.");
+        content.Content.Should().NotContain("??");
+        content.Content.Should().NotContain("replaceAll");
+        content.Content.Should().NotContain("\u21ba");
     }
 
     private sealed class StubMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler

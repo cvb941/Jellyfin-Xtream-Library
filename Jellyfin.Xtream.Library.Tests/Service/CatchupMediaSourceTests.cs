@@ -121,4 +121,27 @@ public class CatchupMediaSourceTests
         Assert.Equal("mul", source.MediaStreams[2].Language);
         Assert.False(source.MediaStreams[2].IsDefault);
     }
+
+    [Fact]
+    public void ParseHlsMasterMediaSource_SupportsFiniteVodCatchup()
+    {
+        const string master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L120.b0,mp4a.40.2"
+            http://127.0.0.1:5050/hls/vod/video/0.m3u8
+            """;
+
+        var source = XtreamCatchupChannel.ParseHlsMasterMediaSource(
+            "vod123",
+            "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-27:10-00/4044.m3u8",
+            master,
+            isInfiniteStream: false,
+            runTimeTicks: TimeSpan.FromHours(1).Ticks);
+
+        Assert.Equal("hls", source.Container);
+        Assert.False(source.IsInfiniteStream);
+        Assert.Equal(TimeSpan.FromHours(1).Ticks, source.RunTimeTicks);
+        Assert.False(source.SupportsProbing);
+    }
 }
