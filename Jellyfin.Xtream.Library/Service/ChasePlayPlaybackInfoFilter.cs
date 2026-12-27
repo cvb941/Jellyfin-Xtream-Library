@@ -25,8 +25,8 @@ namespace Jellyfin.Xtream.Library.Service;
 
 /// <summary>
 /// Rewrites PlaybackInfo responses for catch-up HLS sources (in-progress EVENT chase-play
-/// and finished VOD timeshift) so clients stream directly via <see cref="ChasePlayController"/>
-/// instead of spawning an FFmpeg remux session.
+/// and finished VOD timeshift) and Xtream VOD HLS (<c>/movie/...m3u8</c>) movie streams
+/// so clients stream directly via <see cref="ChasePlayController"/> without spawning FFmpeg.
 /// </summary>
 public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
 {
@@ -38,18 +38,22 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
         {
             foreach (var source in response.MediaSources)
             {
-                if (!string.Equals(source.Container, "hls", StringComparison.OrdinalIgnoreCase)
-                    || string.IsNullOrWhiteSpace(source.Id)
+                if (string.IsNullOrWhiteSpace(source.Id)
                     || string.IsNullOrWhiteSpace(source.Path)
                     || !source.Path.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                bool isChasePlay = source.IsInfiniteStream;
+                bool isHlsContainer = string.Equals(source.Container, "hls", StringComparison.OrdinalIgnoreCase);
+                bool isChasePlay = source.IsInfiniteStream && isHlsContainer;
                 bool isCatchupVodHls = !source.IsInfiniteStream
+                    && isHlsContainer
                     && source.Path.Contains("/timeshift/", StringComparison.OrdinalIgnoreCase);
-                if (!isChasePlay && !isCatchupVodHls)
+                bool isXtreamMovieVodHls = !source.IsInfiniteStream
+                    && (string.IsNullOrEmpty(source.Container) || isHlsContainer)
+                    && source.Path.Contains("/movie/", StringComparison.OrdinalIgnoreCase);
+                if (!isChasePlay && !isCatchupVodHls && !isXtreamMovieVodHls)
                 {
                     continue;
                 }

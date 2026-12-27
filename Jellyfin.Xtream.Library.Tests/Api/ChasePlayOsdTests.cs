@@ -1004,6 +1004,98 @@ public class ChasePlayOsdTests
         ChasePlayController.SelectBestVideoVariant(single).Should().Be(single);
     }
 
+    [Fact]
+    public async Task PlaybackInfoFilter_RoutesXtreamVodMovieHlsWithoutFfmpeg()
+    {
+        var hlsMovieId = "vod-movie-hls-" + Guid.NewGuid().ToString("N");
+        var unprobedMovieId = "vod-movie-unprobed-" + Guid.NewGuid().ToString("N");
+        var mp4MovieId = "vod-movie-mp4-" + Guid.NewGuid().ToString("N");
+        var otherHlsId = "vod-other-hls-" + Guid.NewGuid().ToString("N");
+
+        var hlsMovie = new MediaSourceInfo
+        {
+            Id = hlsMovieId,
+            Container = "hls",
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/movie/u/p/12345.m3u8",
+            RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
+        };
+        var unprobedMovie = new MediaSourceInfo
+        {
+            Id = unprobedMovieId,
+            Container = null,
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/movie/u/p/67890.m3u8",
+            RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
+        };
+        var mp4Movie = new MediaSourceInfo
+        {
+            Id = mp4MovieId,
+            Container = "mp4",
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/movie/u/p/12345.mp4",
+            RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
+        };
+        var otherHls = new MediaSourceInfo
+        {
+            Id = otherHlsId,
+            Container = "hls",
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/vod/other.m3u8",
+            RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
+        };
+
+        var response = new PlaybackInfoResponse
+        {
+            MediaSources = [hlsMovie, unprobedMovie, mp4Movie, otherHls],
+        };
+
+        var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), new ActionDescriptor());
+        var resultExecutingContext = new ResultExecutingContext(
+            actionContext,
+            new List<IFilterMetadata>(),
+            new ObjectResult(response),
+            controller: new object());
+
+        ResultExecutionDelegate next = () => Task.FromResult(new ResultExecutedContext(
+            actionContext,
+            new List<IFilterMetadata>(),
+            resultExecutingContext.Result,
+            controller: new object()));
+
+        var filter = new ChasePlayPlaybackInfoFilter();
+        await filter.OnResultExecutionAsync(resultExecutingContext, next);
+
+        hlsMovie.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{hlsMovieId}/vod.m3u8");
+        hlsMovie.SupportsDirectPlay.Should().BeFalse();
+        hlsMovie.SupportsDirectStream.Should().BeFalse();
+        hlsMovie.SupportsTranscoding.Should().BeTrue();
+        hlsMovie.TranscodingSubProtocol.Should().Be(MediaStreamProtocol.hls);
+
+        unprobedMovie.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{unprobedMovieId}/vod.m3u8");
+        unprobedMovie.SupportsDirectPlay.Should().BeFalse();
+        unprobedMovie.SupportsTranscoding.Should().BeTrue();
+
+        mp4Movie.TranscodingUrl.Should().BeNull();
+        otherHls.TranscodingUrl.Should().BeNull();
+
+        var controller = new ChasePlayController(new Mock<IHttpClientFactory>().Object, NullLogger<ChasePlayController>.Instance)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var ok = (await controller.GetInfo(hlsMovieId)).Should().BeOfType<OkObjectResult>().Subject;
+        ok.Value.Should().BeEquivalentTo(new
+        {
+            runtimeSeconds = (double?)5400.0,
+            isLive = false,
+            liveChannelItemId = (string?)null,
+            liveChannelName = (string?)null,
+            nextItemId = (string?)null,
+            nextItemName = (string?)null,
+        });
+    }
+
     private sealed class StubMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
