@@ -100,6 +100,9 @@
     var activeVod = null;
     var activeLiveTv = null;
     var rejectedLiveTvIds = {};
+    var LIVETV_REJECT_TTL_MS = 15000;
+    var liveTvFetchSeq = 0;
+    var liveTvRetryTimer = null;
     var chaseMeta = null;
     var endInfoRefreshed = false;
     var lastAuthHeader = '';
@@ -954,16 +957,34 @@
         removeNextBar();
     }
 
-    function activateLiveTv(itemId) {
+    function isLiveTvRejected(id) {
+        var until = rejectedLiveTvIds[id];
+        if (!until) {
+            return false;
+        }
+        if (Date.now() < until) {
+            return true;
+        }
+        delete rejectedLiveTvIds[id];
+        return false;
+    }
+
+    function activateLiveTv(itemId, retryCount) {
         if (!itemId || !window.fetch) {
             return;
         }
-        if (activeLiveTv && activeLiveTv.channelItemId === itemId) {
+        var attempt = retryCount || 0;
+        if (attempt === 0 && activeLiveTv && activeLiveTv.channelItemId === itemId) {
             return;
+        }
+        if (liveTvRetryTimer) {
+            clearTimeout(liveTvRetryTimer);
+            liveTvRetryTimer = null;
         }
         clearChase();
         clearVod();
 
+        var seq = ++liveTvFetchSeq;
         activeLiveTv = {
             channelItemId: itemId,
             current: null,
@@ -973,24 +994,52 @@
         window.fetch('../XtreamLibrary/ChasePlay/channel/' + encodeURIComponent(itemId) + '/current')
             .then(function (resp) { return resp && resp.ok ? resp.json() : null; })
             .then(function (data) {
-                if (data && activeLiveTv && activeLiveTv.channelItemId === itemId) {
-                    if (data.current && data.current.itemId) {
-                        activeLiveTv.current = data.current;
+                if (data && data.current && data.current.itemId) {
+                    if (seq === liveTvFetchSeq || (activeLiveTv && activeLiveTv.channelItemId === itemId)) {
+                        activeLiveTv = {
+                            channelItemId: itemId,
+                            current: data.current,
+                            at: Date.now()
+                        };
                         delete rejectedLiveTvIds[itemId];
                         updateOverlay();
+                    }
+                } else if (seq === liveTvFetchSeq) {
+                    if (attempt < 1) {
+                        liveTvRetryTimer = setTimeout(function () {
+                            liveTvRetryTimer = null;
+                            if (activeLiveTv && activeLiveTv.channelItemId === itemId && !activeLiveTv.current) {
+                                activateLiveTv(itemId, attempt + 1);
+                            }
+                        }, 1500);
                     } else {
-                        rejectedLiveTvIds[itemId] = true;
+                        rejectedLiveTvIds[itemId] = Date.now() + LIVETV_REJECT_TTL_MS;
                         clearLiveTv();
                     }
                 }
             })
             .catch(function () {
-                rejectedLiveTvIds[itemId] = true;
-                clearLiveTv();
+                if (seq === liveTvFetchSeq) {
+                    if (attempt < 1) {
+                        liveTvRetryTimer = setTimeout(function () {
+                            liveTvRetryTimer = null;
+                            if (activeLiveTv && activeLiveTv.channelItemId === itemId && !activeLiveTv.current) {
+                                activateLiveTv(itemId, attempt + 1);
+                            }
+                        }, 1500);
+                    } else {
+                        rejectedLiveTvIds[itemId] = Date.now() + LIVETV_REJECT_TTL_MS;
+                        clearLiveTv();
+                    }
+                }
             });
     }
 
     function clearLiveTv() {
+        if (liveTvRetryTimer) {
+            clearTimeout(liveTvRetryTimer);
+            liveTvRetryTimer = null;
+        }
         activeLiveTv = null;
         removeLiveTvButtons();
     }
@@ -1165,7 +1214,7 @@
             return;
         }
         var liveVidId = extractVideoLiveId(src);
-        if (liveVidId && !rejectedLiveTvIds[liveVidId]) {
+        if (liveVidId && !isLiveTvRejected(liveVidId)) {
             if (!activeLiveTv || activeLiveTv.channelItemId !== liveVidId) {
                 activateLiveTv(liveVidId);
             }

@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -52,6 +53,7 @@ public class ChasePlayController : ControllerBase
     private const string XtreamPrefix = "xtream_";
 
     private static readonly ConcurrentDictionary<string, ChasePlayRouteEntry> _routes = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<(int ProviderIndex, int StreamId), SemaphoreSlim> _catchupLoadLocks = new();
     private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -199,7 +201,7 @@ public class ChasePlayController : ControllerBase
             var nextProg = FindNextProgramme(progRef, nowUnix);
             if (nextProg is null && nowUnix >= progRef.StopUnix - 120 && nowUnix <= progRef.StopUnix + 86400)
             {
-                await EnsureTodayCatchupLoadedAsync(progRef.ProviderIndex, progRef.StreamId, cancellationToken).ConfigureAwait(false);
+                await EnsureTodayCatchupLoadedAsync(progRef.ProviderIndex, progRef.StreamId, nowUnix, skipIfCurrentExists: false, cancellationToken).ConfigureAwait(false);
                 nextProg = FindNextProgramme(progRef, nowUnix);
             }
 
@@ -254,8 +256,9 @@ public class ChasePlayController : ControllerBase
             var match = FindCurrentProgramme(providerIndex, streamId, nowUnix);
             if (match is null)
             {
-                await EnsureTodayCatchupLoadedAsync(providerIndex, streamId, cancellationToken).ConfigureAwait(false);
-                match = FindCurrentProgramme(providerIndex, streamId, nowUnix);
+                var loadedItems = await EnsureTodayCatchupLoadedAsync(providerIndex, streamId, nowUnix, skipIfCurrentExists: true, cancellationToken).ConfigureAwait(false);
+                match = FindCurrentProgramme(providerIndex, streamId, nowUnix)
+                    ?? FindCurrentProgrammeIn(loadedItems, providerIndex, streamId, nowUnix);
             }
 
             if (match is var (progItem, progRef))
@@ -499,15 +502,27 @@ public class ChasePlayController : ControllerBase
         }
     }
 
-    private async Task EnsureTodayCatchupLoadedAsync(int providerIndex, int streamId, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<BaseItem>> EnsureTodayCatchupLoadedAsync(
+        int providerIndex,
+        int streamId,
+        long nowUnix,
+        bool skipIfCurrentExists,
+        CancellationToken cancellationToken)
     {
         if (_libraryManager is null || _channelManager is null)
         {
-            return;
+            return Array.Empty<BaseItem>();
         }
 
+        var gate = _catchupLoadLocks.GetOrAdd((providerIndex, streamId), static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (skipIfCurrentExists && FindCurrentProgramme(providerIndex, streamId, nowUnix) is not null)
+            {
+                return Array.Empty<BaseItem>();
+            }
+
             var catchupChannels = _libraryManager.GetItemList(new InternalItemsQuery
             {
                 IncludeItemTypes = new[] { BaseItemKind.Channel },
@@ -517,7 +532,7 @@ public class ChasePlayController : ControllerBase
             var catchupChannel = catchupChannels.Count > 0 ? catchupChannels[0] : null;
             if (catchupChannel is null)
             {
-                return;
+                return Array.Empty<BaseItem>();
             }
 
             var progress = new Progress<double>();
@@ -529,7 +544,7 @@ public class ChasePlayController : ControllerBase
             var channelFolder = level1.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, channelExternalId, StringComparison.Ordinal));
             if (channelFolder is null)
             {
-                return;
+                return Array.Empty<BaseItem>();
             }
 
             var todayExternalId = CatchupItemId.ForDay(providerIndex, streamId, 0);
@@ -540,17 +555,36 @@ public class ChasePlayController : ControllerBase
             var todayFolder = level2.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, todayExternalId, StringComparison.Ordinal));
             if (todayFolder is null)
             {
-                return;
+                return Array.Empty<BaseItem>();
             }
 
-            await _channelManager.GetChannelItemsInternal(
+            var level3 = await _channelManager.GetChannelItemsInternal(
                 new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = todayFolder.Id },
                 progress,
                 cancellationToken).ConfigureAwait(false);
+
+            var loadedItems = level3.Items ?? Array.Empty<BaseItem>();
+            if (skipIfCurrentExists
+                && FindCurrentProgramme(providerIndex, streamId, nowUnix) is null
+                && FindCurrentProgrammeIn(loadedItems, providerIndex, streamId, nowUnix) is null)
+            {
+                level3 = await _channelManager.GetChannelItemsInternal(
+                    new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = todayFolder.Id },
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+                loadedItems = level3.Items ?? Array.Empty<BaseItem>();
+            }
+
+            return loadedItems;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Failed to auto-load today's catch-up folder for provider {Provider} stream {StreamId}", providerIndex, streamId);
+            return Array.Empty<BaseItem>();
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
@@ -637,9 +671,18 @@ public class ChasePlayController : ControllerBase
         return _libraryManager.GetItemList(query).ToArray();
     }
 
-    private (BaseItem Item, CatchupItemRef Ref)? FindCurrentProgramme(int providerIndex, int streamId, long nowUnix)
+    private static (BaseItem Item, CatchupItemRef Ref)? FindCurrentProgrammeIn(
+        IEnumerable<BaseItem>? items,
+        int providerIndex,
+        int streamId,
+        long nowUnix)
     {
-        foreach (var item in GetCatchupProgrammeItems())
+        if (items is null)
+        {
+            return null;
+        }
+
+        foreach (var item in items)
         {
             if (CatchupItemId.TryParse(item.ExternalId, out var r)
                 && r.Kind == CatchupItemKind.Programme
@@ -654,6 +697,9 @@ public class ChasePlayController : ControllerBase
 
         return null;
     }
+
+    private (BaseItem Item, CatchupItemRef Ref)? FindCurrentProgramme(int providerIndex, int streamId, long nowUnix)
+        => FindCurrentProgrammeIn(GetCatchupProgrammeItems(), providerIndex, streamId, nowUnix);
 
     private BaseItem? FindNextProgramme(CatchupItemRef currentRef, long nowUnix)
     {

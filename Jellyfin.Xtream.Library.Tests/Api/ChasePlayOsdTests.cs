@@ -854,6 +854,126 @@ public class ChasePlayOsdTests
         content.Content.Should().NotContain("\u21ba");
     }
 
+    [Fact]
+    public async Task GetCurrentChannelCatchup_SerializesConcurrentColdLoads_AndReturnsCurrentForBoth()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        const int providerIndex = 0;
+        const int streamId = 4146;
+
+        var tvChannelId = Guid.NewGuid();
+        var tvChannel = new LiveTvChannel
+        {
+            Id = tvChannelId,
+            Name = "Dvojka HD",
+            ExternalId = $"xtream_{providerIndex}_{streamId}",
+        };
+        var catchupRoot = new Channel
+        {
+            Id = Guid.NewGuid(),
+            Name = XtreamCatchupChannel.ChannelDisplayName,
+        };
+        var channelFolder = new Folder
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dvojka",
+            ExternalId = CatchupItemId.ForChannel(providerIndex, streamId),
+        };
+        var todayFolder = new Folder
+        {
+            Id = Guid.NewGuid(),
+            Name = "Today",
+            ExternalId = CatchupItemId.ForDay(providerIndex, streamId, 0),
+        };
+        var loadedProg = new Video
+        {
+            Id = Guid.NewGuid(),
+            Name = "28.12. Test Programme",
+            ExternalId = CatchupItemId.ForProgramme(
+                providerIndex,
+                streamId,
+                nowUnix - 600,
+                nowUnix + 1800),
+        };
+
+        var loaded = false;
+        var level3Calls = 0;
+        var lib = new Mock<ILibraryManager>();
+        lib.Setup(l => l.GetItemById(tvChannelId)).Returns(tvChannel);
+        lib.Setup(l => l.GetItemList(It.Is<InternalItemsQuery>(q => q.IncludeItemTypes.Contains(BaseItemKind.Channel))))
+            .Returns(new List<BaseItem> { catchupRoot });
+        lib.Setup(l => l.GetItemList(It.Is<InternalItemsQuery>(q => q.IncludeItemTypes.Contains(BaseItemKind.Video))))
+            .Returns(() => loaded ? new List<BaseItem> { loadedProg } : new List<BaseItem>());
+
+        var chanMgr = new Mock<IChannelManager>();
+        chanMgr.Setup(c => c.GetChannelItemsInternal(It.IsAny<InternalItemsQuery>(), It.IsAny<IProgress<double>>(), It.IsAny<CancellationToken>()))
+            .Returns<InternalItemsQuery, IProgress<double>, CancellationToken>(async (q, _, ct) =>
+            {
+                if (q.ParentId == Guid.Empty)
+                {
+                    return new QueryResult<BaseItem>(new[] { (BaseItem)channelFolder });
+                }
+
+                if (q.ParentId == channelFolder.Id)
+                {
+                    return new QueryResult<BaseItem>(new[] { (BaseItem)todayFolder });
+                }
+
+                Interlocked.Increment(ref level3Calls);
+                await Task.Delay(120, ct).ConfigureAwait(false);
+                loaded = true;
+                return new QueryResult<BaseItem>(new[] { (BaseItem)loadedProg });
+            });
+
+        var controller1 = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            lib.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            chanMgr.Object)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+        var controller2 = new ChasePlayController(
+            new Mock<IHttpClientFactory>().Object,
+            NullLogger<ChasePlayController>.Instance,
+            lib.Object,
+            new Mock<ISessionManager>().Object,
+            null!,
+            chanMgr.Object)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+        var results = await Task.WhenAll(
+            controller1.GetCurrentChannelCatchup(tvChannelId.ToString("N")),
+            controller2.GetCurrentChannelCatchup(tvChannelId.ToString("N")));
+
+        level3Calls.Should().Be(1);
+        foreach (var r in results)
+        {
+            var ok = r.Should().BeOfType<OkObjectResult>().Subject;
+            var json = System.Text.Json.JsonSerializer.Serialize(ok.Value);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            doc.RootElement.GetProperty("current").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Object);
+            doc.RootElement.GetProperty("current").GetProperty("name").GetString().Should().Be("28.12. Test Programme");
+        }
+    }
+
+    [Fact]
+    public void OsdScript_UsesTtlRejectionAndRetryInsteadOfPermanentReject()
+    {
+        using var stream = typeof(ChasePlayController).Assembly.GetManifestResourceStream(
+            "Jellyfin.Xtream.Library.Configuration.Web.chaseplay-osd.js");
+        stream.Should().NotBeNull();
+        using var reader = new StreamReader(stream!, Encoding.UTF8);
+        var js = reader.ReadToEnd();
+        js.Should().Contain("LIVETV_REJECT_TTL_MS");
+        js.Should().Contain("isLiveTvRejected");
+        js.Should().NotContain("rejectedLiveTvIds[itemId] = true");
+    }
+
     private sealed class StubMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
