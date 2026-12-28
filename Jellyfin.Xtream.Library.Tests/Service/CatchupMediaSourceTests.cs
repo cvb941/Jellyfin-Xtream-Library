@@ -144,4 +144,34 @@ public class CatchupMediaSourceTests
         Assert.Equal(TimeSpan.FromHours(1).Ticks, source.RunTimeTicks);
         Assert.False(source.SupportsProbing);
     }
+
+    [Fact]
+    public void ParseHlsMasterMediaSource_PicksHighestResolutionAndBitrateFromMultiVariantMaster()
+    {
+        const string master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Slovak",LANGUAGE="slk",DEFAULT=YES,AUTOSELECT=YES,URI="http://127.0.0.1:5050/hls/abc/audio/0.m3u8"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Slovak",LANGUAGE="slo",DEFAULT=NO,AUTOSELECT=YES,URI="http://127.0.0.1:5050/hls/abc/subtitles/0.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L120.b0,mp4a.40.2",AUDIO="audio",SUBTITLES="subs"
+            http://127.0.0.1:5050/hls/abc/video/0.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1300000,RESOLUTION=960x540,CODECS="hvc1.1.6.L90.b0,mp4a.40.2",AUDIO="audio",SUBTITLES="subs"
+            http://127.0.0.1:5050/hls/abc/video/1.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=360000,RESOLUTION=480x270,CODECS="hvc1.1.6.L63.b0,mp4a.40.2",AUDIO="audio",SUBTITLES="subs"
+            http://127.0.0.1:5050/hls/abc/video/2.m3u8
+            """;
+
+        var source = XtreamCatchupChannel.ParseHlsMasterMediaSource(
+            "abr123",
+            "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-28:10-00/4044.m3u8",
+            master,
+            isInfiniteStream: false,
+            runTimeTicks: TimeSpan.FromHours(1).Ticks);
+
+        Assert.Equal("hevc", source.MediaStreams[0].Codec);
+        Assert.Equal(1280, source.MediaStreams[0].Width);
+        Assert.Equal(720, source.MediaStreams[0].Height);
+        Assert.Equal(3400000, source.MediaStreams[0].BitRate);
+        Assert.Equal(3528000, source.Bitrate);
+    }
 }

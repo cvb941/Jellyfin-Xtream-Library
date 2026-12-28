@@ -362,25 +362,52 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         int? videoBitrate = null;
         string videoCodec = "h264";
         string audioCodec = "aac";
+        bool foundVariant = false;
+        int bestHeight = -1;
+        int bestBandwidth = -1;
 
         foreach (var rawLine in masterPlaylist.Split('\n'))
         {
             var line = rawLine.Trim();
             if (line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
             {
+                int? parsedBw = null;
                 var bwMatch = Regex.Match(line, @"BANDWIDTH=(\d+)");
                 if (bwMatch.Success && int.TryParse(bwMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bw))
                 {
-                    videoBitrate = bw;
+                    parsedBw = bw;
                 }
 
+                int? parsedW = null;
+                int? parsedH = null;
                 var resMatch = Regex.Match(line, @"RESOLUTION=(\d+)x(\d+)");
                 if (resMatch.Success
                     && int.TryParse(resMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var w)
                     && int.TryParse(resMatch.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var h))
                 {
-                    width = w;
-                    height = h;
+                    parsedW = w;
+                    parsedH = h;
+                }
+
+                int rankH = parsedH ?? 0;
+                int rankBw = parsedBw ?? 0;
+                if (foundVariant && (rankH < bestHeight || (rankH == bestHeight && rankBw <= bestBandwidth)))
+                {
+                    continue;
+                }
+
+                foundVariant = true;
+                bestHeight = rankH;
+                bestBandwidth = rankBw;
+                if (parsedBw.HasValue)
+                {
+                    videoBitrate = parsedBw.Value;
+                }
+
+                if (parsedW.HasValue && parsedH.HasValue)
+                {
+                    width = parsedW.Value;
+                    height = parsedH.Value;
                 }
 
                 var codecsMatch = Regex.Match(line, @"CODECS=""([^""]+)""");

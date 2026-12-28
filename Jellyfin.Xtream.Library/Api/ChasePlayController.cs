@@ -56,6 +56,9 @@ public class ChasePlayController : ControllerBase
     private static readonly ConcurrentDictionary<(int ProviderIndex, int StreamId), SemaphoreSlim> _catchupLoadLocks = new();
     private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _hlsBandwidthRegex = new(@"BANDWIDTH=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _hlsResolutionRegex = new(@"RESOLUTION=(\d+)x(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly string[] _lineSeparators = new[] { "\r\n", "\n" };
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ChasePlayController> _logger;
@@ -116,6 +119,102 @@ public class ChasePlayController : ControllerBase
                 : null;
             _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds, isLive);
         }
+    }
+
+    internal static string SelectBestVideoVariant(string masterPlaylist)
+    {
+        if (string.IsNullOrEmpty(masterPlaylist))
+        {
+            return masterPlaylist;
+        }
+
+        var lines = masterPlaylist.Split(_lineSeparators, StringSplitOptions.None);
+        var variantRanges = new List<(int InfIndex, int UriIndex, int Height, long Bandwidth)>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (!trimmed.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            long bw = 0;
+            var bwMatch = _hlsBandwidthRegex.Match(trimmed);
+            if (bwMatch.Success && long.TryParse(bwMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBw))
+            {
+                bw = parsedBw;
+            }
+
+            int h = 0;
+            var resMatch = _hlsResolutionRegex.Match(trimmed);
+            if (resMatch.Success && int.TryParse(resMatch.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedH))
+            {
+                h = parsedH;
+            }
+
+            for (int j = i + 1; j < lines.Length; j++)
+            {
+                var nextTrimmed = lines[j].Trim();
+                if (nextTrimmed.Length == 0 || nextTrimmed.StartsWith('#'))
+                {
+                    continue;
+                }
+
+                variantRanges.Add((i, j, h, bw));
+                i = j;
+                break;
+            }
+        }
+
+        if (variantRanges.Count < 2)
+        {
+            return masterPlaylist;
+        }
+
+        var bestIdx = 0;
+        for (int i = 1; i < variantRanges.Count; i++)
+        {
+            var cur = variantRanges[i];
+            var best = variantRanges[bestIdx];
+            if (cur.Height > best.Height || (cur.Height == best.Height && cur.Bandwidth > best.Bandwidth))
+            {
+                bestIdx = i;
+            }
+        }
+
+        var kept = variantRanges[bestIdx];
+        var skip = new bool[lines.Length];
+        for (int i = 0; i < variantRanges.Count; i++)
+        {
+            if (i == bestIdx)
+            {
+                continue;
+            }
+
+            for (int k = variantRanges[i].InfIndex; k <= variantRanges[i].UriIndex; k++)
+            {
+                skip[k] = true;
+            }
+        }
+
+        var output = new List<string>(lines.Length);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (skip[i])
+            {
+                continue;
+            }
+
+            if (i == lines.Length - 1 && lines[i].Length == 0)
+            {
+                continue;
+            }
+
+            output.Add(lines[i]);
+        }
+
+        _ = kept;
+        return string.Join("\n", output) + "\n";
     }
 
     /// <summary>
@@ -485,7 +584,7 @@ public class ChasePlayController : ControllerBase
                 return StatusCode((int)response.StatusCode);
             }
 
-            var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var content = SelectBestVideoVariant(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
             Response.Headers.CacheControl = "no-cache";
             if (includeRuntimeHeader && entry.IsLive && entry.RuntimeSeconds is > 0)
             {
